@@ -139,7 +139,21 @@ Note that KF8 files can contain fonts that are zlib-compressed. They need to be 
 
 There is a proof-of-concept, highly experimental adapter for [PDF.js](https://mozilla.github.io/pdf.js/), with which you can show PDFs using the same fixed-layout renderer for EPUBs.
 
-CBZs are similarly handled like fixed-layout EPUBs.
+CBZs are similarly handled like fixed-layout EPUBs. The default
+`makeComicBook(loader, file)` keeps the legacy image order so saved section
+indices still address the same images. Readers that do not have legacy indices
+can opt in to case-insensitive filtering and numeric path ordering with
+`makeComicBook(loader, file, { pageOrder: 'natural' })`.
+
+The PDF adapter loads the host's PDF.js module at `@pdfjs/pdf.mjs`. Supply a
+matching worker and same-origin fonts, CMaps, and layer styles under
+`/vendor/pdfjs/`.
+
+A generic `flow="scrolled"` setting does not change fixed pages. To opt in
+to the new scroll strip for adapter-generated PDF or comic pages, set both
+`enable-fixed-scroll` and `flow="scrolled"` on the fixed-layout renderer.
+Background frame loading is reserved for adapter-generated pages; book markup
+continues to be subject to the host's CSP and must not be treated as trusted.
 
 ### The Renderers
 

@@ -519,7 +519,7 @@ export class MOBI extends PDB {
         super()
         this.unzlib = unzlib
     }
-    async open(file) {
+    async open(file, { metadataOnly = false } = {}) {
         await super.open(file)
         // TODO: if (this.pdb.type === 'TEXt')
         this.headers = this.#getHeaders(await super.loadRecord(0))
@@ -538,6 +538,13 @@ export class MOBI extends PDB {
             }
         }
         await this.#setup()
+        // Metadata-only short-circuit. Skips the (expensive) MOBI6 /
+        // KF8 init(), which walks every text record and parses
+        // fdst/skel/frag indices the importer never reads.
+        // `this.headers` and `this.decode()` are already populated by
+        // #setup, so `this.getMetadata()` and `this.getCover()` are
+        // the only surfaces the caller is allowed to use here.
+        if (metadataOnly) return this
         return isKF8 ? new KF8(this).init() : new MOBI6(this).init()
     }
     #getHeaders(buf) {
@@ -643,6 +650,7 @@ export class MOBI extends PDB {
 
 const mbpPagebreakRegex = /<\s*(?:mbp:)?pagebreak[^>]*>/gi
 const fileposRegex = /<[^<>]+filepos=['"]{0,1}(\d+)[^<>]*>/gi
+const selfClosingRegex = /<(a|div|span|p)\s*\/>/gi
 
 const getIndent = el => {
     let x = 0
@@ -665,6 +673,17 @@ function rawBytesToString(uint8Array) {
         result += String.fromCharCode.apply(null, uint8Array.subarray(i, i + chunkSize))
     }
     return result
+}
+
+// MOBI6 image records carry no MIME type, so tell the format by its signature;
+// an untyped blob is saved as text by the webview (readest #6562).
+const getImageType = raw => {
+    const b = ArrayBuffer.isView(raw) ? raw : new Uint8Array(raw)
+    if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg'
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png'
+    if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif'
+    if (b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp'
+    return ''
 }
 
 class MOBI6 {
@@ -788,7 +807,7 @@ class MOBI6 {
     async loadResource(index) {
         if (this.#resourceCache.has(index)) return this.#resourceCache.get(index)
         const raw = await this.mobi.loadResource(index)
-        const url = URL.createObjectURL(new Blob([raw]))
+        const url = URL.createObjectURL(new Blob([raw], { type: getImageType(raw) }))
         this.#resourceCache.set(index, url)
         return url
     }
@@ -840,9 +859,14 @@ class MOBI6 {
         this.#textCache.set(section, str)
         return str
     }
+    #sanitize(str) {
+        // HTML5 ignores the `/` in `<tag/>` for non-void elements,
+        // leaving the tag unclosed. Rewrite the ones we've seen in MOBI.
+        return str.replace(selfClosingRegex, '<$1></$1>')
+    }
     async createDocument(section) {
         const str = await this.loadText(section)
-        return this.parser.parseFromString(str, this.#type)
+        return this.parser.parseFromString(this.#sanitize(str), this.#type)
     }
     async loadSection(section) {
         if (this.#cache.has(section)) return this.#cache.get(section)
@@ -950,6 +974,7 @@ class KF8 {
     #rawTail = new Uint8Array()
     #lastLoadedHead = -1
     #lastLoadedTail = -1
+    #rawQueue = Promise.resolve()
     #type = MIME.XHTML
     #inlineMap = new Map()
     constructor(mobi) {
@@ -1092,7 +1117,7 @@ class KF8 {
         const newData = await event.detail.data
         const newType = await event.detail.type
         const doc = newType === MIME.SVG ? this.parser.parseFromString(newData, newType) : null
-        return [new Blob([newData], { newType }),
+        return [new Blob([newData], { type: newType }),
             // SVG wrappers need to be inlined
             // as browsers don't allow external resources when loading SVG as an image
             doc?.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'image')?.length
@@ -1113,7 +1138,22 @@ class KF8 {
     // NOTE: there doesn't seem to be a way to access text randomly?
     // how to know the decompressed size of the records without decompressing?
     // 4096 is just the maximum size
-    async loadRaw(start, end) {
+    //
+    // `#loadRawLocked` appends records to `#rawHead` / `#rawTail` across an
+    // `await`, so overlapping calls would interleave and land the records in
+    // completion order instead of index order, shifting every byte offset
+    // after the first out-of-order append. That never showed up when the book
+    // is an in-memory `File` (slices settle in issue order), but a file read
+    // through ranged requests finishes out of order, and the renderer does
+    // overlap loads — it preloads the adjacent section while another one is
+    // still loading. Serialize on a promise chain so the walk stays ordered;
+    // whichever call runs second usually finds its window already buffered.
+    loadRaw(start, end) {
+        const result = this.#rawQueue.then(() => this.#loadRawLocked(start, end))
+        this.#rawQueue = result.then(() => {}, () => {})
+        return result
+    }
+    async #loadRawLocked(start, end) {
         // here we load either from the front or back until we have reached the
         // required offsets; at worst you'd have to load half the book at once
         const distanceHead = end - this.#rawHead.length
@@ -1232,5 +1272,35 @@ class KF8 {
     }
     destroy() {
         for (const url of this.#cache.values()) URL.revokeObjectURL(url)
+    }
+}
+
+// Standalone MOBI metadata + cover extractor.
+//
+// Drives just enough of `MOBI.open()` to populate `this.headers` and
+// `this.decode()` — the PalmDB header, the record offsets table,
+// record 0 (PalmDoc header + MobiHeader + EXTH), and the decoder /
+// decompressor hookup. Crucially it does **not** drive
+// `new MOBI6(this).init()` / `new KF8(this).init()`: those walk every
+// text record in the book (decompressing and parsing fdst/skel/frag
+// indices), which is the expensive part of opening a MOBI and the
+// importer never reads any of their outputs.
+//
+// The result is byte-stable against `MOBI.open()`'s metadata path —
+// `identifier` is `mobi.uid.toString()` (PalmDB UID, foliate's
+// canonical MOBI identifier), title/author/etc. go through the same
+// `unescapeHTML` paths in `getMetadata()` — so callers (e.g. a
+// platform-native pre-parser) can build a `Book.metadata` that
+// matches what the reader path produces, without paying for the
+// `init()` work the importer doesn't consume.
+//
+// Returns `{ metadata, getCover }` where `getCover` is a thunk that
+// loads the cover record on demand (the importer typically prefers
+// a pre-resized cover from the native side and ignores this).
+export const readMobiMetadata = async (file, { unzlib } = {}) => {
+    const m = await new MOBI({ unzlib }).open(file, { metadataOnly: true })
+    return {
+        metadata: m.getMetadata(),
+        getCover: m.getCover.bind(m),
     }
 }

@@ -21,8 +21,37 @@ const getAlphabet = el => {
     return x ? x : el.parentElement ? getAlphabet(el.parentElement) : null
 }
 
-const getSegmenter = (lang = 'en', granularity = 'word') => {
-    const segmenter = new Intl.Segmenter(lang, { granularity })
+// A segment ending in one of these is merged into the next instead of ending a
+// sentence: titles, an initial or dotted capitals (J. R. R., U.S.), and labels
+// that precede a number. Only abbreviations that come before a capital or a
+// digit need listing; the segmenter never breaks before a lowercase word.
+const endsWithAbbreviation = /[\s.](?:Mrs?|Ms|Dr|Prof|Rev|St|Mt|Jr|Sr|No|Vol|Ch|Fig|pp?|[A-Z])\.\s*$/
+
+// UAX #29 can't tell an opening quote from a closing one, so it keeps a
+// quote or bracket that directly follows 。！？ (and any closing quotes
+// after it) in the sentence that ends there. CJK text puts no space
+// between sentences, so 摔。“臭小子。” segments as 摔。“ | 臭小子。”, and
+// “你好。”“我很好。” as “你好。”“ | 我很好。”. Move that run of opening
+// quotes and brackets (Ps/Pi) to the start of the next sentence, where
+// CJK typesetting puts it. Only full-width sentence ends qualify: German
+// closes a quote with “, which is Pi.
+const openersAfterSentenceEnd = /[。！？][\p{Pe}\p{Pf}]*([\p{Ps}\p{Pi}]+)$/u
+
+const relocateTrailingOpeners = rawSegments => {
+    const segments = rawSegments.map(({ index, segment, isWordLike }) =>
+        ({ index, segment, isWordLike }))
+    for (let i = 0; i < segments.length - 1; i++) {
+        const run = segments[i].segment.match(openersAfterSentenceEnd)?.[1]
+        if (!run) continue
+        segments[i].segment = segments[i].segment.slice(0, -run.length)
+        segments[i + 1].index -= run.length
+        segments[i + 1].segment = run + segments[i + 1].segment
+    }
+    return segments
+}
+
+const getSegmenter = (lang, granularity = 'word') => {
+    const segmenter = new Intl.Segmenter(lang || undefined, { granularity })
     const granularityIsWord = granularity === 'word'
     return function* (strs, makeRange) {
         const str = strs.join('').replace(/\r\n/g, '  ').replace(/\r/g, ' ').replace(/\n/g, ' ')
@@ -30,26 +59,26 @@ const getSegmenter = (lang = 'en', granularity = 'word') => {
         let strIndex = -1
         let sum = 0
         const rawSegments = Array.from(segmenter.segment(str))
+        const segments = granularityIsWord
+            ? rawSegments : relocateTrailingOpeners(rawSegments)
         const mergedSegments = []
-        for (let i = 0; i < rawSegments.length; i++) {
-            const current = rawSegments[i]
-            const next = rawSegments[i + 1]
-            const segment = current.segment.trim()
-            const nextSegment = next?.segment?.trim()
-            const endsWithAbbr = /(?:^|\s)([A-Z][a-z]{1,5})\.$/.test(segment)
-            const nextStartsWithCapital = /^[A-Z]/.test(nextSegment || '')
-            if (endsWithAbbr && nextStartsWithCapital) {
+        for (let i = 0, j = 0; i < segments.length; i++) {
+            const current = segments[i]
+            const segment = ' ' + current.segment
+            const endsWithAbbr = endsWithAbbreviation.test(segment)
+            if (!endsWithAbbr || i >= (segments.length-1)) {
                 const mergedSegment = {
-                    index: current.index,
-                    segment: current.segment + (next?.segment || ''),
-                    isWordLike: true,
+                    index: segments[j].index,
+                    segment: '',
+                    isWordLike: (i == j) ? current.isWordLike : true,
+                }
+                while (j <= i) {
+                    mergedSegment.segment += segments[j++].segment
                 }
                 mergedSegments.push(mergedSegment)
-                i++
-            } else {
-                mergedSegments.push(current)
             }
         }
+
         for (const { index, segment, isWordLike } of mergedSegments) {
             if (granularityIsWord && !isWordLike) continue
             while (sum <= index) sum += strs[++strIndex].length
@@ -72,8 +101,16 @@ const fragmentToSSML = (fragment, nodeFilter, inherited) => {
 
     const convert = (node, parent, inheritedAlphabet) => {
         if (!node) return
-        if (node.nodeType === 3) return ssml.createTextNode(node.textContent)
-        if (node.nodeType === 4) return ssml.createCDATASection(node.textContent)
+        // Text nodes go through the filter too: the text walker that produces
+        // the marks already honours it, and content that is skipped there (a
+        // bare ruby base inside <ruby>, say) must not reach the speech either,
+        // or the two disagree about what is being read.
+        if (node.nodeType === 3 || node.nodeType === 4) {
+            if (nodeFilter && nodeFilter(node) === NodeFilter.FILTER_REJECT) return
+            return node.nodeType === 3
+                ? ssml.createTextNode(node.textContent)
+                : ssml.createCDATASection(node.textContent)
+        }
         if (node.nodeType !== 1 && node.nodeType !== 11) return
         if (nodeFilter && nodeFilter(node) === NodeFilter.FILTER_REJECT) return
 
@@ -118,12 +155,17 @@ const fragmentToSSML = (fragment, nodeFilter, inherited) => {
     return ssml
 }
 
+// The marks go into a copy owned by a document of its own: a document updates
+// every one of its live ranges on each mutation, and a section can hold a
+// range for each of its thousands of sentences (a read-aloud timeline does)
+let markDocument
 const getFragmentWithMarks = (range, textWalker, nodeFilter, granularity) => {
     const lang = getLang(range.commonAncestorContainer)
     const alphabet = getAlphabet(range.commonAncestorContainer)
 
     const segmenter = getSegmenter(lang, granularity)
-    const fragment = range.cloneContents()
+    markDocument ??= document.implementation.createHTMLDocument('')
+    const fragment = markDocument.importNode(range.cloneContents(), true)
 
     // we need ranges on both the original document (for highlighting)
     // and the document fragment (for inserting marks)
@@ -142,26 +184,198 @@ const getFragmentWithMarks = (range, textWalker, nodeFilter, granularity) => {
 
 const rangeIsEmpty = range => !range.toString().trim()
 
-function* getBlocks(doc) {
-    let last
-    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT)
+// A line-end hyphen of a PDF text layer, set aside so that the word it breaks
+// is read whole. An element, not a text node, so it survives the copy that
+// receives the marks.
+const LINE_HYPHEN = 'foliate-line-hyphen'
+// Scripts set without spaces between words, and their punctuation
+const NO_SPACE = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3000-\\u303F\\uFF00-\\uFFEF]'
+const noSpaceAtEnd = new RegExp(`${NO_SPACE}$`, 'u')
+const noSpaceAtStart = new RegExp(`^${NO_SPACE}`, 'u')
+
+const skipLineHyphens = nodeFilter => nodeFilter && (node =>
+    node.nodeType === 1 && node.localName === LINE_HYPHEN
+        ? NodeFilter.FILTER_REJECT : nodeFilter(node))
+
+// pdf.js ends each printed line with a <br> and no space, and the <br> is not
+// read (#3771), so the last word of a line ran into the first of the next.
+// Join each wrap for reading: with a space, or without the hyphen of a word
+// hyphenated across the break when the next line goes on in lowercase
+// (explanator-ily), keeping it before a capital (Javier-Castellanos). The
+// space is a text node of its own beside the <br>, where it doesn't render.
+const joinPDFLines = (doc, textLayer) => {
+    const walker = doc.createTreeWalker(textLayer, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT)
+    const wraps = []
+    let last = null, br = null
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.nodeType === 1) {
+            if (node.localName === 'br') br = last ? { br: node, before: last } : null
+            continue
+        }
+        if (!node.nodeValue) continue
+        if (br) wraps.push({ ...br, after: node })
+        br = null
+        last = node
+    }
+    for (const { br, before, after } of wraps) {
+        const a = before.nodeValue, b = after.nodeValue
+        if (/\s$/.test(a) || /^\s/.test(b) || before.parentNode.localName === LINE_HYPHEN) continue
+        if (/[-‐]$/.test(a) && /^\p{Ll}/u.test(b)) {
+            const hyphen = doc.createElement(LINE_HYPHEN)
+            before.splitText(a.length - 1)
+            before.nextSibling.replaceWith(hyphen)
+            hyphen.textContent = a.slice(-1)
+            continue
+        }
+        if (/[-‐­]$/.test(a) || noSpaceAtEnd.test(a) || noSpaceAtStart.test(b)) continue
+        br.before(doc.createTextNode(' '))
+    }
+}
+
+// For PDF text layers, split content into sentence-level blocks so TTS
+// reads one sentence at a time instead of the whole page in one block.
+// Text nodes are split at sentence boundaries so that every block range
+// aligns with node edges — this prevents the text walker from including
+// text outside the sentence in word marks.
+function* getPDFSentenceBlocks(doc, textLayer) {
+    joinPDFLines(doc, textLayer)
+    const collectNodes = () => {
+        const w = doc.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT)
+        const res = []
+        for (let n = w.nextNode(); n; n = w.nextNode()) res.push(n)
+        return res
+    }
+
+    let nodes = collectNodes()
+    if (!nodes.length) return
+
+    const fullText = nodes.map(n => n.nodeValue).join('')
+    if (!fullText.trim()) return
+
+    // Find sentence boundary positions
+    const lang = getLang(textLayer) || undefined
+    const segmenter = new Intl.Segmenter(lang, { granularity: 'sentence' })
+    const boundaries = new Set()
+    for (const { index } of relocateTrailingOpeners([...segmenter.segment(fullText)]))
+        if (index > 0) boundaries.add(index)
+
+    // Split text nodes at sentence boundaries so ranges align with node edges.
+    // Process in reverse order to preserve earlier character positions.
+    let cum = 0
+    const nodeStarts = nodes.map(n => { const s = cum; cum += n.nodeValue.length; return s })
+
+    for (const pos of [...boundaries].sort((a, b) => b - a)) {
+        for (let i = 0; i < nodes.length; i++) {
+            const start = nodeStarts[i]
+            const end = start + nodes[i].nodeValue.length
+            if (pos > start && pos < end) {
+                nodes[i].splitText(pos - start)
+                break
+            }
+        }
+    }
+
+    // Re-collect nodes after splits and group into sentence blocks
+    nodes = collectNodes()
+    cum = 0
+    let groupStart = 0
+    let blockCount = 0
+
+    for (let i = 0; i < nodes.length; i++) {
+        cum += nodes[i].nodeValue.length
+        const isEnd = i === nodes.length - 1 || boundaries.has(cum)
+        if (isEnd) {
+            const range = doc.createRange()
+            range.setStart(nodes[groupStart], 0)
+            range.setEnd(nodes[i], nodes[i].nodeValue.length)
+            if (!rangeIsEmpty(range)) {
+                blockCount++
+                yield range
+            }
+            groupStart = i + 1
+        }
+    }
+}
+
+function* getBlocks(doc, nodeFilter) {
+    const root = doc.body
+        ?? doc.querySelector('body')
+        ?? doc.documentElement
+
+    // For PDF text layers, yield sentence-level blocks
+    const textLayer = root.querySelector?.('.textLayer')
+    if (textLayer) {
+        yield* getPDFSentenceBlocks(doc, textLayer)
+        return
+    }
+
+    let last
+    let sawBlock = false
+    let sawSkipped = false
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT)
+    let node = walker.nextNode()
+    while (node) {
         const name = node.tagName.toLowerCase()
-        if (blockTags.has(name)) {
+        // A rejected block element (e.g. a footnote/endnote aside) must not be
+        // read: skip its whole subtree and end the preceding block before it
+        // so its text doesn't leak into the adjacent block. Inline rejects are
+        // left to the text walker in getFragmentWithMarks().
+        if (blockTags.has(name)
+                && nodeFilter?.(node) === NodeFilter.FILTER_REJECT) {
+            sawSkipped = true
             if (last) {
                 last.setEndBefore(node)
                 if (!rangeIsEmpty(last)) yield last
+                last = null
             }
-            last = doc.createRange()
-            last.setStart(node, 0)
+            const skipped = node
+            do node = walker.nextNode()
+            while (node && (skipped.compareDocumentPosition(node)
+                & Node.DOCUMENT_POSITION_CONTAINED_BY))
+            continue
         }
+        if (blockTags.has(name)) {
+            if (last) {
+                last.setEndBefore(node)
+                if (!rangeIsEmpty(last)) {
+                    yield last
+                    last = null
+                }
+            }
+            // Reuse the range of an empty block: a document updates every
+            // live range on each mutation, and a single-file book (or a chunk
+            // of one, with its placeholders) can have thousands of them
+            last ??= doc.createRange()
+            last.setStart(node, 0)
+            sawBlock = true
+        }
+        node = walker.nextNode()
     }
-    if (!last) {
+    if (last) {
+        last.setEndAfter(root.lastChild ?? root)
+        if (!rangeIsEmpty(last)) yield last
+    } else if (!sawBlock && !sawSkipped) {
         last = doc.createRange()
-        last.setStart(doc.body.firstChild ?? doc.body, 0)
+        last.setStart(root.firstChild ?? root, 0)
+        last.setEndAfter(root.lastChild ?? root)
+        if (!rangeIsEmpty(last)) yield last
     }
-    last.setEndAfter(doc.body.lastChild ?? doc.body)
-    if (!rangeIsEmpty(last)) yield last
+}
+
+// Enumerate every TTS segment of the document in order without touching any
+// TTS instance state. blockIndex/markName match what a TTS instance produces
+// for the same granularity, so callers (e.g. a playback timeline) can
+// correlate the enumeration with live marks and use each range with from().
+export function* getSentences(doc, textWalker, nodeFilter, granularity = 'sentence') {
+    nodeFilter = skipLineHyphens(nodeFilter)
+    let blockIndex = 0
+    for (const range of getBlocks(doc, nodeFilter)) {
+        const lang = getLang(range.commonAncestorContainer)
+        const segmenter = getSegmenter(lang, granularity)
+        for (const [name, segRange] of textWalker(range, segmenter, nodeFilter))
+            yield { blockIndex, markName: name, range: segRange }
+        blockIndex++
+    }
 }
 
 class ListIterator {
@@ -230,9 +444,10 @@ export class TTS {
     #lastMark
     #serializer = new XMLSerializer()
     constructor(doc, textWalker, nodeFilter, highlight, granularity) {
+        nodeFilter = skipLineHyphens(nodeFilter)
         this.doc = doc
         this.highlight = highlight
-        this.#list = new ListIterator(getBlocks(doc), range => {
+        this.#list = new ListIterator(getBlocks(doc, nodeFilter), range => {
             const { entries, ssml } = getFragmentWithMarks(range, textWalker, nodeFilter, granularity)
             this.#ranges = new Map(entries)
             return [ssml, range]
@@ -352,13 +567,22 @@ export class TTS {
         this.#lastMark = null
         const [doc] = this.#list.find(range_ =>
             range.compareBoundaryPoints(Range.END_TO_START, range_) <= 0)
+        // Pick the mark whose sentence contains the selection: the last mark
+        // that begins at or before it. Taking the first mark beginning at or
+        // after the selection skipped to the next sentence whenever the
+        // selected word was not its sentence's first word.
         let mark
-        for (const [name, range_] of this.#ranges.entries())
-            if (range.compareBoundaryPoints(Range.START_TO_START, range_) <= 0) {
-                mark = name
-                break
-            }
+        for (const [name, range_] of this.#ranges.entries()) {
+            if (range.compareBoundaryPoints(Range.START_TO_START, range_) < 0) break
+            mark = name
+        }
         return this.#speak(doc, ssml => this.#getMarkElement(ssml, mark))
+    }
+    getLastRange() {
+        if (this.#lastMark) {
+            const range = this.#ranges.get(this.#lastMark)
+            if (range) return range.cloneRange()
+        }
     }
     setMark(mark) {
         const range = this.#ranges.get(mark)
